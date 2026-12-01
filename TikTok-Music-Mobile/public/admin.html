@@ -120,6 +120,12 @@
       <thead><tr><th>Device ID</th><th>Ngày bắt đầu</th><th>Ngày hết hạn</th><th>Trạng thái</th><th>Hành động</th></tr></thead>
       <tbody id="deviceTable"><tr><td colspan="5">Đang tải...</td></tr></tbody>
     </table>
+
+    <h2>💬 Góp ý & Báo lỗi từ người dùng</h2>
+    <table>
+      <thead><tr><th>Thời gian</th><th>Người gửi / Phòng</th><th>Nội dung</th></tr></thead>
+      <tbody id="feedbackTable"><tr><td colspan="3">Đang tải...</td></tr></tbody>
+    </table>
   </div>
 
   <script>
@@ -205,8 +211,31 @@
             </tr>`;
           }).join('');
         } else {
-          document.getElementById('deviceTable').innerHTML = '<tr><td colspan="4" style="color:#9aa0b9">Chưa có thiết bị nào</td></tr>';
+          document.getElementById('deviceTable').innerHTML = '<tr><td colspan="5" style="color:#9aa0b9">Chưa có thiết bị nào</td></tr>';
         }
+
+        // Load user feedback
+        try {
+          const fbRes = await fetch('/api/admin/feedback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: savedPass })
+          });
+          const fbData = await fbRes.json();
+          const fbList = fbData.feedbacks || [];
+          const esc = s => String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+          if (fbList.length > 0) {
+            document.getElementById('feedbackTable').innerHTML = fbList.map(f => `
+              <tr>
+                <td style="white-space:nowrap;font-size:0.75rem">${f.createdAt ? new Date(f.createdAt).toLocaleString('vi-VN') : '—'}</td>
+                <td><b>${esc(f.name)}</b>${f.room ? `<br><span style="font-size:0.72rem;color:#00f2fe">@${esc(f.room)}</span>` : ''}</td>
+                <td style="white-space:pre-wrap;word-break:break-word">${esc(f.message)}</td>
+              </tr>
+            `).join('');
+          } else {
+            document.getElementById('feedbackTable').innerHTML = '<tr><td colspan="3" style="color:#9aa0b9">Chưa có góp ý nào</td></tr>';
+          }
+        } catch(e) {}
       } catch(e) {}
     }
 

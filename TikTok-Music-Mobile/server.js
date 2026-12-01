@@ -174,84 +174,11 @@ function getTodayStr() {
 }
 
 function getLicenseStatus() {
-  if (process.env.BYPASS_LICENSE === 'true' || process.env.PROJECT_DOMAIN) {
-    return { activated: true, reason: 'monthly' };
-  }
-  if (!fs.existsSync(LICENSE_FILE)) return { activated: false, reason: 'not_activated' };
-  try {
-    const cfg = loadLicenseConfig();
-    const machineId = getMachineId();
-    if (cfg.blockedMachines && cfg.blockedMachines.includes(machineId)) {
-      return { activated: false, reason: 'blocked' };
-    }
-    const data = JSON.parse(fs.readFileSync(LICENSE_FILE, 'utf8'));
-    if (data.type === 'trial') {
-      const today = getTodayStr();
-      if (today > data.expiryDate) {
-        return { activated: false, reason: 'trial_expired', expiryDate: data.expiryDate };
-      }
-      const expectedKey = generateTrialKey(machineId, cfg.salt, data.expiryDate);
-      if (data.licenseKey !== expectedKey) return { activated: false, reason: 'invalid' };
-      const daysLeft = Math.ceil((new Date(data.expiryDate) - new Date(today)) / 86400000);
-      return { activated: true, reason: 'trial', expiryDate: data.expiryDate, daysLeft };
-    }
-    const expectedKey = generateLicenseKey(machineId, cfg.salt, getCurrentPeriod());
-    if (data.licenseKey !== expectedKey) return { activated: false, reason: 'expired' };
-    return { activated: true, reason: 'monthly' };
-  } catch (e) {
-    return { activated: false, reason: 'error' };
-  }
+  return { activated: true, reason: 'free' };
 }
 
 async function verifyClientLicense(deviceId, key) {
-  if (process.env.BYPASS_LICENSE === 'true') {
-    return { activated: true, reason: 'monthly' };
-  }
-  if (!deviceId || !key) return { activated: false, reason: 'not_activated' };
-
-  // Kiểm tra thiết bị bị chặn
-  const blocked = await isDeviceBlocked(deviceId);
-  if (blocked) return { activated: false, reason: 'blocked' };
-
-  try {
-    const cfg = loadLicenseConfig();
-    const cleanKey = key.trim().toUpperCase();
-
-    // Check monthly key
-    const expectedMonthly = generateLicenseKey(deviceId, cfg.salt, getCurrentPeriod());
-    if (cleanKey === expectedMonthly) {
-      return { activated: true, reason: 'monthly' };
-    }
-
-    // Check universal trial key (dùng MongoDB)
-    if (cleanKey === UNIVERSAL_TRIAL_KEY) {
-      const record = await getTrialRecord(deviceId);
-      if (record) {
-        const today = getTodayStr();
-        if (today > record.expiryDate) {
-          return { activated: false, reason: 'trial_expired', expiryDate: record.expiryDate };
-        }
-        const daysLeft = Math.ceil((new Date(record.expiryDate) - new Date(today)) / 86400000);
-        return { activated: true, reason: 'trial', expiryDate: record.expiryDate, daysLeft };
-      }
-      return { activated: false, reason: 'not_activated' };
-    }
-
-    // Check device-specific trial key
-    const expiryDateStr = detectTrialKey(deviceId, cfg.salt, cleanKey);
-    if (expiryDateStr) {
-      const today = getTodayStr();
-      if (today > expiryDateStr) {
-        return { activated: false, reason: 'trial_expired', expiryDate: expiryDateStr };
-      }
-      const daysLeft = Math.ceil((new Date(expiryDateStr) - new Date(today)) / 86400000);
-      return { activated: true, reason: 'trial', expiryDate: expiryDateStr, daysLeft };
-    }
-
-    return { activated: false, reason: 'invalid' };
-  } catch (e) {
-    return { activated: false, reason: 'error' };
-  }
+  return { activated: true, reason: 'free' };
 }
 
 function isActivated() {
@@ -417,15 +344,18 @@ app.use(express.json());
 
 // Activation check middleware
 // *** ĐỔI THÀNH true ĐỂ TẮT LICENSE (chế độ phát triển) ***
-const BYPASS_LICENSE = false;
+const BYPASS_LICENSE = true;
 
 app.use(async (req, res, next) => {
   if (BYPASS_LICENSE) return next();
   const allowedPaths = [
     '/',
     '/index.html',
+    '/overlay.html',
     '/activation.html',
     '/admin.html',
+    '/api/feedback',
+    '/api/admin/feedback',
     '/api/activate',
     '/api/verify-license',
     '/api/machine-id',
@@ -828,6 +758,57 @@ app.post('/api/verify-license', async (req, res) => {
   res.json(status);
 });
 
+// --- USER FEEDBACK (Góp ý / Báo lỗi) ---
+const memoryFeedbacks = [];
+
+app.post('/api/feedback', async (req, res) => {
+  try {
+    const { name, message, room } = req.body || {};
+    const cleanMsg = String(message || '').trim().slice(0, 1000);
+    const cleanName = String(name || 'Người dùng ẩn danh').trim().slice(0, 80);
+    const cleanRoom = String(room || '').trim().slice(0, 80);
+    if (!cleanMsg) {
+      return res.status(400).json({ error: 'Vui lòng nhập nội dung góp ý!' });
+    }
+    const doc = {
+      name: cleanName || 'Người dùng ẩn danh',
+      room: cleanRoom,
+      message: cleanMsg,
+      createdAt: new Date().toISOString()
+    };
+    if (mongoDb) {
+      await mongoDb.collection('user_feedback').insertOne(doc);
+    } else {
+      memoryFeedbacks.unshift(doc);
+      if (memoryFeedbacks.length > 50) memoryFeedbacks.pop();
+    }
+    res.json({ success: true, message: 'Cảm ơn bạn đã gửi góp ý!' });
+  } catch (e) {
+    res.status(500).json({ error: 'Không thể lưu góp ý lúc này, vui lòng thử lại!' });
+  }
+});
+
+app.post('/api/admin/feedback', async (req, res) => {
+  const { password } = req.body || {};
+  const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
+  if (password !== adminPassword) {
+    return res.status(401).json({ error: 'Sai mật khẩu admin!' });
+  }
+  try {
+    let list = memoryFeedbacks;
+    if (mongoDb) {
+      list = await mongoDb.collection('user_feedback')
+        .find({})
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .toArray();
+    }
+    res.json({ success: true, feedbacks: list });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // Config (per room)
 app.get('/api/config', async (req, res) => {
   const roomId = req.query.room;
@@ -1070,8 +1051,26 @@ app.post('/api/tiktok/connect', (req, res) => {
       })
       .catch(err => {
         room.connectionStatus = 'disconnected';
-        io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username: roomId, error: err.message });
-        io.to(roomId).emit('sys-log', { type: 'error', text: `Không thể kết nối tới @${username}: ${err.message}` });
+        const rawErr = [
+          err && err.message ? err.message : '',
+          ...(Array.isArray(err && err.errors) ? err.errors.map(e => (e && e.message) ? e.message : String(e)) : [])
+        ].join(' | ');
+        let friendlyErr = '';
+        if (rawErr.includes('"secret":true') || rawErr.includes('private')) {
+          friendlyErr = `Tài khoản @${username} đang để chế độ Riêng tư! Hãy mở TikTok → Cài đặt → Quyền riêng tư → Tắt "Tài khoản riêng tư" rồi kết nối lại.`;
+        } else if (/isn't online|not online|offline|live has ended|status":4/i.test(rawErr)) {
+          friendlyErr = `Tài khoản @${username} hiện chưa bật Live! Hãy mở phát Live trên TikTok trước rồi bấm Kết Nối.`;
+        } else if (/user_not_found|not found|404/i.test(rawErr)) {
+          friendlyErr = `Không tìm thấy tài khoản @${username}. Vui lòng kiểm tra lại đúng TikTok ID (không có dấu cách).`;
+        } else if (/blocked|SIGI_STATE|429|rate|euler/i.test(rawErr)) {
+          friendlyErr = `TikTok đang tạm chặn hoặc @${username} chưa bật Live công khai. Vui lòng kiểm tra phiên Live và thử lại sau vài giây.`;
+        } else {
+          friendlyErr = err && err.message
+            ? `Không thể kết nối tới @${username}: ${err.message}`
+            : `Không thể kết nối tới @${username}. Hãy kiểm tra tài khoản đã bật Live công khai chưa.`;
+        }
+        io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username: roomId, error: friendlyErr });
+        io.to(roomId).emit('sys-log', { type: 'error', text: friendlyErr });
         room.tiktokConnection = null;
       });
 
@@ -1163,7 +1162,10 @@ app.get('/api/rooms', (req, res) => {
 // Network info for OBS URL display
 app.get('/api/network-info', (req, res) => {
   const lanIp = getLanIp();
-  res.json({ lanIp, port: PORT, overlayUrl: `http://${lanIp}:${PORT}/overlay.html` });
+  const host = req.get('host');
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const overlayUrl = host ? `${proto}://${host}/overlay.html` : `http://${lanIp}:${PORT}/overlay.html`;
+  res.json({ lanIp, port: PORT, overlayUrl });
 });
 
 // Socket.IO (room-based)

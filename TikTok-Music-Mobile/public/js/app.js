@@ -125,6 +125,8 @@ let systemConfig = {
   giftTtsLang: 'en',
   playlist: [],
   autoPlay: true,
+  repeatComboSongs: true,
+  maxQueueSize: 20,
   giftMappings: {},
   giftIdMappings: {}  // ID-based mapping (ngôn ngữ-agnostic)
 };
@@ -343,12 +345,36 @@ function addKnownGift(name, diamonds, giftPictureUrl, giftId = null) {
   }
 }
 
+function normalizeSearchText(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .trim();
+}
+
 function renderGiftDropdown() {
   if (!customGiftSelectOptions) return;
   const currentVal = mappingGiftName.value;
   customGiftSelectOptions.innerHTML = '';
 
+  // Sticky search box inside dropdown (tìm nhanh trong ~800 quà)
+  const searchWrap = document.createElement('div');
+  searchWrap.className = 'gift-search-sticky';
+  const searchInput = document.createElement('input');
+  searchInput.type = 'text';
+  searchInput.id = 'giftSearchInput';
+  searchInput.placeholder = '🔍 Tìm nhanh tên quà hoặc số xu...';
+  searchInput.autocomplete = 'off';
+  searchWrap.addEventListener('click', (e) => e.stopPropagation());
+  searchInput.addEventListener('click', (e) => e.stopPropagation());
+  searchWrap.appendChild(searchInput);
+  customGiftSelectOptions.appendChild(searchWrap);
+
   const sorted = [...knownGifts].sort((a, b) => (a.diamonds || 0) - (b.diamonds || 0));
+  const optionElements = [];
   
   sorted.forEach(g => {
     const opt = document.createElement('div');
@@ -357,9 +383,10 @@ function renderGiftDropdown() {
     
     let iconHtml = '';
     const cleanLabel = g.label ? g.label : g.name;
+    opt.setAttribute('data-search', normalizeSearchText(`${g.name} ${cleanLabel} ${g.diamonds || ''}`));
     
     if (g.imageUrl) {
-      iconHtml = `<img src="${g.imageUrl}" alt="${g.name}" onerror="this.outerHTML='<span class=custom-select-option-icon>${getGiftIcon(g.name)}</span>'">`;
+      iconHtml = `<img src="${g.imageUrl}" alt="${g.name}" loading="lazy" onerror="this.outerHTML='<span class=custom-select-option-icon>${getGiftIcon(g.name)}</span>'">`;
     } else {
       iconHtml = `<span class="custom-select-option-icon">${getGiftIcon(g.name)}</span>`;
     }
@@ -375,6 +402,16 @@ function renderGiftDropdown() {
     });
     
     customGiftSelectOptions.appendChild(opt);
+    optionElements.push(opt);
+  });
+
+  // Live filter when typing
+  searchInput.addEventListener('input', () => {
+    const q = normalizeSearchText(searchInput.value);
+    optionElements.forEach(opt => {
+      const hay = opt.getAttribute('data-search') || '';
+      opt.style.display = (!q || hay.includes(q)) ? 'flex' : 'none';
+    });
   });
 
   // Manual input option
@@ -637,6 +674,8 @@ function saveToLocal() {
       chatTranslateEnabled: systemConfig.chatTranslateEnabled,
       autoGreetEnabled: systemConfig.autoGreetEnabled,
       greetTemplate: systemConfig.greetTemplate,
+      repeatComboSongs: systemConfig.repeatComboSongs !== false,
+      maxQueueSize: systemConfig.maxQueueSize || 20,
       ttsRate: systemConfig.ttsRate,
       ttsPitch: systemConfig.ttsPitch
     }));
@@ -663,6 +702,8 @@ async function loadConfig() {
     if (localCfg.chatTranslateEnabled !== undefined) systemConfig.chatTranslateEnabled = localCfg.chatTranslateEnabled;
     if (localCfg.autoGreetEnabled !== undefined) systemConfig.autoGreetEnabled = localCfg.autoGreetEnabled;
     if (localCfg.greetTemplate !== undefined) systemConfig.greetTemplate = localCfg.greetTemplate;
+    if (localCfg.repeatComboSongs !== undefined) systemConfig.repeatComboSongs = localCfg.repeatComboSongs;
+    if (localCfg.maxQueueSize !== undefined) systemConfig.maxQueueSize = localCfg.maxQueueSize;
     if (localCfg.ttsRate !== undefined) systemConfig.ttsRate = localCfg.ttsRate;
     if (localCfg.ttsPitch !== undefined) systemConfig.ttsPitch = localCfg.ttsPitch;
     // Khôi phục giftMappings từ local trước (sẽ bị override bởi server nếu server có data)
@@ -728,12 +769,31 @@ async function loadConfig() {
     greetTemplateInput.value = systemConfig.greetTemplate;
   }
 
+  const repeatComboToggle = document.getElementById('repeatComboToggle');
+  if (repeatComboToggle) {
+    repeatComboToggle.classList.toggle('active', systemConfig.repeatComboSongs !== false);
+  }
+  const maxQueueInput = document.getElementById('maxQueueInput');
+  if (maxQueueInput) {
+    maxQueueInput.value = systemConfig.maxQueueSize || 20;
+  }
+
   systemConfig.giftMappings = systemConfig.giftMappings || {};
   systemConfig.giftIdMappings = systemConfig.giftIdMappings || {};
   renderMappingList();
 
   // STEP 4: Lưu lại local (bao gồm data mới nhất từ server nếu có)
   saveToLocal();
+}
+
+let __saveConfigTimer = null;
+function saveConfigDebounced(delayMs = 500) {
+  saveToLocal();
+  if (__saveConfigTimer) clearTimeout(__saveConfigTimer);
+  __saveConfigTimer = setTimeout(() => {
+    __saveConfigTimer = null;
+    saveConfig();
+  }, delayMs);
 }
 
 async function saveConfig() {
@@ -917,13 +977,25 @@ function initSocket() {
       return;
     }
 
-    // Queue song based on repeat count (x1 = 1 bài, x3 = 3 bài, ...)
-    const repeatCount = data.repeatCount || 1;
-    for (let i = 0; i < repeatCount; i++) {
+    // Queue song based on combo setting & max queue limit
+    const repeatCombo = systemConfig.repeatComboSongs !== false;
+    const rawRepeat = repeatCombo ? (data.repeatCount || 1) : 1;
+    const maxQueue = Math.max(1, parseInt(systemConfig.maxQueueSize, 10) || 20);
+    const availableSlots = Math.max(0, maxQueue - playbackQueue.length);
+
+    if (availableSlots <= 0) {
+      addLog('system', 'warning', `Hàng đợi đã đầy (${maxQueue} bài) — tạm bỏ qua quà từ @${data.uniqueId}`);
+      return;
+    }
+
+    const timesToQueue = Math.min(rawRepeat, availableSlots);
+    for (let i = 0; i < timesToQueue; i++) {
       queueNextSong(data);
     }
-    if (repeatCount > 1) {
-      addLog('system', 'info', `🎁 x${repeatCount} → Thêm ${repeatCount} bài vào hàng đợi`);
+    if (timesToQueue > 1) {
+      addLog('system', 'info', `🎁 x${data.repeatCount || 1} → Thêm ${timesToQueue} bài vào hàng đợi`);
+    } else if (rawRepeat > availableSlots) {
+      addLog('system', 'warning', `Hàng đợi đạt giới hạn ${maxQueue} bài (chỉ thêm ${timesToQueue}/${rawRepeat} bài)`);
     }
   });
 }
@@ -1303,8 +1375,9 @@ function setupEventListeners() {
       currentRoom = username;
       window.history.replaceState({}, '', `?room=${encodeURIComponent(username)}`);
       socket.emit('join-room', currentRoom);
-      // Reload config for this room
+      // Reload config for this room & update OBS overlay URL
       await loadConfig();
+      loadNetworkInfo();
     }
     
     const endpoint = isConnected ? roomUrl('/api/tiktok/disconnect') : '/api/tiktok/connect';
@@ -1363,14 +1436,14 @@ function setupEventListeners() {
     addLog('system', 'info', 'Đã xóa hàng đợi');
   });
 
-  // Volume
+  // Volume (debounced to avoid spamming POST /api/config while dragging)
   volumeSlider.addEventListener('input', (e) => {
     const val = parseFloat(e.target.value);
     audioPlayer.volume = val;
     updateVolumeIcon(val);
     volumeLabel.textContent = Math.round(val * 100) + '%';
     systemConfig.volume = val;
-    saveConfig();
+    saveConfigDebounced(500);
   });
 
   // Progress seek
@@ -1506,11 +1579,103 @@ function setupEventListeners() {
     });
   });
 
+  // Combo repeat toggle
+  const repeatComboToggle = document.getElementById('repeatComboToggle');
+  if (repeatComboToggle) {
+    repeatComboToggle.classList.toggle('active', systemConfig.repeatComboSongs !== false);
+    repeatComboToggle.addEventListener('click', () => {
+      repeatComboToggle.classList.toggle('active');
+      systemConfig.repeatComboSongs = repeatComboToggle.classList.contains('active');
+      saveConfig();
+    });
+  }
+
+  // Max queue size input
+  const maxQueueInput = document.getElementById('maxQueueInput');
+  if (maxQueueInput) {
+    maxQueueInput.value = systemConfig.maxQueueSize || 20;
+    maxQueueInput.addEventListener('change', (e) => {
+      let val = parseInt(e.target.value, 10);
+      if (isNaN(val) || val < 1) val = 1;
+      if (val > 100) val = 100;
+      e.target.value = val;
+      systemConfig.maxQueueSize = val;
+      saveConfig();
+    });
+  }
+
+  // Song search filter in Quà -> Nhạc tab
+  const songSearchInput = document.getElementById('songSearchInput');
+  if (songSearchInput) {
+    songSearchInput.addEventListener('input', (e) => {
+      updateMappingSongSelectOptions(e.target.value);
+    });
+  }
+
+  // Send Feedback button
+  const sendFeedbackBtn = document.getElementById('sendFeedbackBtn');
+  if (sendFeedbackBtn) {
+    sendFeedbackBtn.addEventListener('click', async () => {
+      const nameEl = document.getElementById('feedbackNameInput');
+      const msgEl = document.getElementById('feedbackMessageInput');
+      const statusEl = document.getElementById('feedbackStatus');
+      const message = (msgEl ? msgEl.value : '').trim();
+      const name = (nameEl ? nameEl.value : '').trim();
+
+      if (!message) {
+        if (statusEl) {
+          statusEl.style.display = 'block';
+          statusEl.style.color = 'var(--warning-color)';
+          statusEl.textContent = '⚠️ Vui lòng nhập nội dung góp ý trước khi gửi!';
+        }
+        return;
+      }
+
+      sendFeedbackBtn.disabled = true;
+      sendFeedbackBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang gửi...';
+      try {
+        const res = await fetch('/api/feedback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, message, room: getEffectiveRoom() })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          if (msgEl) msgEl.value = '';
+          if (statusEl) {
+            statusEl.style.display = 'block';
+            statusEl.style.color = 'var(--success-color)';
+            statusEl.textContent = '✅ Đã gửi góp ý thành công! Cảm ơn bạn nhiều.';
+          }
+        } else {
+          if (statusEl) {
+            statusEl.style.display = 'block';
+            statusEl.style.color = 'var(--danger-color, #ff4d6d)';
+            statusEl.textContent = '❌ ' + (data.error || 'Gửi thất bại, vui lòng thử lại!');
+          }
+        }
+      } catch (e) {
+        if (statusEl) {
+          statusEl.style.display = 'block';
+          statusEl.style.color = 'var(--danger-color, #ff4d6d)';
+          statusEl.textContent = '❌ Lỗi kết nối server!';
+        }
+      } finally {
+        sendFeedbackBtn.disabled = false;
+        sendFeedbackBtn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Gửi Góp Ý';
+      }
+    });
+  }
+
   // Custom select triggers
   if (customGiftSelectTrigger) {
     customGiftSelectTrigger.addEventListener('click', (e) => {
       e.stopPropagation();
-      customGiftSelectContainer.classList.toggle('active');
+      const isOpen = customGiftSelectContainer.classList.toggle('active');
+      if (isOpen) {
+        const giftSearch = document.getElementById('giftSearchInput');
+        if (giftSearch) setTimeout(() => giftSearch.focus(), 50);
+      }
     });
   }
 
@@ -1546,6 +1711,11 @@ function setupEventListeners() {
       resetGiftDropdown();
       mappingSongSelect.value = '';
       customGiftInput.value = '';
+      const songSearchEl = document.getElementById('songSearchInput');
+      if (songSearchEl && songSearchEl.value) {
+        songSearchEl.value = '';
+        updateMappingSongSelectOptions('');
+      }
       addLog('system', 'success', `Đã liên kết quà "${giftName}" thành công!`);
     });
   }
@@ -2183,7 +2353,7 @@ function renderMappingList() {
   const keys = Object.keys(mappings);
 
   if (keys.length === 0) {
-    mappingList.innerHTML = '<div class="empty-state"><i class="fa-solid fa-link-slash"></i><p>Chưa có liên kết nào. Nhạc sẽ phát tuần tự theo Playlist.</p></div>';
+    mappingList.innerHTML = '<div class="empty-state"><i class="fa-solid fa-link-slash"></i><p>Chưa có liên kết nào. Hãy chọn quà tặng và bài hát bên trên để tự động phát nhạc!</p></div>';
     return;
   }
 
@@ -2219,7 +2389,10 @@ function renderMappingList() {
         </div>
       </div>
       <div class="song-actions">
-        <button class="btn-icon delete" onclick="deleteMapping('${escapeQuotes(giftName)}')">
+        <button class="btn-icon test-gift" title="Phát thử quà này (không tốn xu)" onclick="testGiftMapping('${escapeQuotes(giftName)}')">
+          <i class="fa-solid fa-play"></i>
+        </button>
+        <button class="btn-icon delete" title="Xóa liên kết" onclick="deleteMapping('${escapeQuotes(giftName)}')">
           <i class="fa-solid fa-xmark"></i>
         </button>
       </div>
@@ -2228,15 +2401,35 @@ function renderMappingList() {
   });
 }
 
-function updateMappingSongSelectOptions() {
+window.testGiftMapping = (giftName) => {
+  const known = knownGifts.find(g => g.name && g.name.toLowerCase() === giftName.toLowerCase());
+  const fakeGift = {
+    giftName,
+    giftId: known ? known.id : null,
+    repeatCount: 1,
+    diamondCount: known ? (known.diamonds || 1) : 1,
+    nickname: 'Thử Nghiệm',
+    uniqueId: 'test_gift'
+  };
+  addLog('system', 'info', `🧪 Đang phát thử quà "${giftName}"...`);
+  queueNextSong(fakeGift);
+};
+
+function updateMappingSongSelectOptions(filterText = '') {
   if (!mappingSongSelect) return;
+  const currentSelected = mappingSongSelect.value;
+  const q = normalizeSearchText(filterText);
   mappingSongSelect.innerHTML = '<option value="">-- Chọn bài hát --</option><option value="SYNTH_FALLBACK">Nhạc Synthesizer</option>';
   library.forEach(song => {
+    if (q && !normalizeSearchText(song.name + ' ' + song.filename).includes(q)) return;
     const opt = document.createElement('option');
     opt.value = song.filename;
     opt.textContent = song.name;
     mappingSongSelect.appendChild(opt);
   });
+  if (currentSelected && Array.from(mappingSongSelect.options).some(o => o.value === currentSelected)) {
+    mappingSongSelect.value = currentSelected;
+  }
 }
 
 // ========================================
@@ -2473,13 +2666,20 @@ loadSoundEffects();
 setupSoundLongPress();
 
 // ========================================
-// NETWORK INFO
+// NETWORK INFO (OBS Overlay URL with room)
 // ========================================
 async function loadNetworkInfo() {
+  if (!obsOverlayUrlInput) return;
+  const room = getEffectiveRoom();
+  const roomQuery = room ? `?room=${encodeURIComponent(room)}` : '';
+  if (window.location.origin && !window.location.origin.startsWith('file:')) {
+    obsOverlayUrlInput.value = `${window.location.origin}/overlay.html${roomQuery}`;
+    return;
+  }
   try {
     const res = await fetch('/api/network-info');
     const data = await res.json();
-    obsOverlayUrlInput.value = data.overlayUrl || `http://localhost:3000/overlay.html`;
+    obsOverlayUrlInput.value = (data.overlayUrl || 'http://localhost:3000/overlay.html') + roomQuery;
   } catch (e) {}
 }
 
@@ -2506,7 +2706,9 @@ async function loadLicenseStatus() {
     const res = await fetch('/api/license-status');
     const data = await res.json();
 
-    if (data.reason === 'trial' && data.daysLeft !== undefined) {
+    if (data.reason === 'free') {
+      licenseInfo.innerHTML = `<p class="setting-help" style="color: var(--success-color);">🎉 Phiên bản Miễn Phí — Đang mở công khai cho mọi người</p>`;
+    } else if (data.reason === 'trial' && data.daysLeft !== undefined) {
       trialBanner.textContent = `⏱️ Dùng thử — Còn ${data.daysLeft} ngày (hết hạn ${data.expiryDate})`;
       trialBanner.style.display = 'block';
       licenseInfo.innerHTML = `<p class="setting-help" style="color: var(--warning-color);">🔑 Bản dùng thử — Còn ${data.daysLeft} ngày</p>`;

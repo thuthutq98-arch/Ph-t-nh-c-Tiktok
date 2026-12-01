@@ -1,4 +1,12 @@
 const socket = io();
+const overlayUrlParams = new URLSearchParams(window.location.search);
+const overlayRoom = overlayUrlParams.get('room') || '';
+if (overlayRoom) {
+  socket.on('connect', () => {
+    socket.emit('join-room', overlayRoom);
+  });
+  socket.emit('join-room', overlayRoom);
+}
 const giftAlertContainer = document.getElementById('giftAlertContainer');
 const nowPlayingCard = document.querySelector('.now-playing-card');
 const overlayVinyl = document.getElementById('overlayVinyl');

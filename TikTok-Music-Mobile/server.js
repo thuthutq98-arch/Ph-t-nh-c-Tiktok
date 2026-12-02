@@ -1279,43 +1279,83 @@ app.post('/api/tiktok/connect', (req, res) => {
 
       room.tiktokConnection = new TikTokLiveConnection(username, connOptions);
 
-      // GIFT event (có chống trùng lặp streak/event từ TikTok)
+      // GIFT event (tương thích cả tiktok-live-connector v2.5+ proto v3 lẫn bản cũ + chống trùng lặp)
       if (!room.processedGifts) room.processedGifts = new Set();
       room.tiktokConnection.on(WebcastEvent.GIFT, data => {
-        const uniqueId = data.user ? data.user.uniqueId : (data.uniqueId || 'user');
-        const nickname = data.user ? data.user.nickname : (data.nickname || 'Người xem');
-        const profilePictureUrl = (data.user && data.user.avatarThumb && data.user.avatarThumb.mUrls) ? data.user.avatarThumb.mUrls[0] : (data.profilePictureUrl || null);
-        const giftName = data.giftDetails ? data.giftDetails.giftName : (data.giftName || 'Gift_' + data.giftId);
-        const diamondCount = data.giftDetails ? data.giftDetails.diamondCount : (data.diamondCount || 0);
-        const repeatCount = data.repeatCount || 1;
-        const giftType = data.giftDetails ? data.giftDetails.giftType : (data.giftType || 1);
-        const isStreak = giftType === 1;
+        const userObj = data.user || {};
+        const giftObj = data.gift || {};
+        const detailsObj = data.giftDetails || {};
+        const giftId = data.giftId || giftObj.id || null;
+        const uniqueId = userObj.displayId || userObj.uniqueId || data.uniqueId || 'user';
+        const nickname = userObj.nickname || data.nickname || uniqueId || 'Người xem';
+        const profilePictureUrl =
+          userObj.avatarThumb?.urlList?.[0] ||
+          userObj.avatarThumb?.mUrls?.[0] ||
+          userObj.avatarLarge?.urlList?.[0] ||
+          data.profilePictureUrl ||
+          null;
+        const giftName =
+          giftObj.name ||
+          detailsObj.giftName ||
+          data.giftName ||
+          (giftId ? 'Gift_' + giftId : 'Gift');
+        const rawDiamonds =
+          giftObj.diamondCount ??
+          detailsObj.diamondCount ??
+          data.diamondCount;
+        const diamondCount = (rawDiamonds !== undefined && rawDiamonds !== null && Number(rawDiamonds) > 0)
+          ? Number(rawDiamonds)
+          : 1;
+        const repeatCount = Number(data.repeatCount || data.comboCount || 1);
+        const giftType = giftObj.type ?? detailsObj.giftType ?? data.giftType ?? 1;
+        const isStreak = (giftObj.combo === true) || (giftType === 1);
         const isStreakEnd = data.repeatEnd === 1 || data.repeatEnd === true || data.repeatEnd === 'true';
-        const giftPictureUrl = (data.giftDetails && data.giftDetails.giftPictureUrl)
-          ? data.giftDetails.giftPictureUrl
-          : (data.giftPictureUrl || null);
+        const giftPictureUrl =
+          giftObj.image?.urlList?.[0] ||
+          giftObj.icon?.urlList?.[0] ||
+          detailsObj.giftPictureUrl ||
+          detailsObj.giftImage?.url?.[0] ||
+          data.giftPictureUrl ||
+          null;
+
         if (!isStreak || isStreakEnd) {
-          const groupId = data.groupId || data.msgId || `${uniqueId}_${data.giftId}_${repeatCount}_${Math.floor(Date.now() / 3000)}`;
-          const dedupKey = `${uniqueId}_${data.giftId}_${groupId}_${repeatCount}`;
+          const groupId = data.groupId || data.logId || data.msgId || `${uniqueId}_${giftId}_${repeatCount}_${Math.floor(Date.now() / 3000)}`;
+          const dedupKey = `${uniqueId}_${giftId}_${groupId}_${repeatCount}`;
           if (room.processedGifts.has(dedupKey)) return;
           room.processedGifts.add(dedupKey);
           setTimeout(() => room.processedGifts.delete(dedupKey), 10000);
 
-          io.to(roomId).emit('gift', { giftName, repeatCount, diamondCount, nickname, uniqueId, giftId: data.giftId, profilePictureUrl, giftPictureUrl });
+          io.to(roomId).emit('gift', {
+            giftName,
+            repeatCount,
+            diamondCount,
+            nickname,
+            uniqueId,
+            giftId,
+            profilePictureUrl,
+            giftPictureUrl
+          });
         }
       });
 
-      // CHAT event
+      // CHAT event (tương thích v2.5+ dùng data.content và bản cũ dùng data.comment)
       room.tiktokConnection.on(WebcastEvent.CHAT, data => {
-        const uniqueId = data.user ? data.user.uniqueId : (data.uniqueId || 'user');
-        const nickname = data.user ? data.user.nickname : (data.nickname || 'Người xem');
-        const profilePictureUrl = (data.user && data.user.avatarThumb && data.user.avatarThumb.mUrls) ? data.user.avatarThumb.mUrls[0] : null;
-        io.to(roomId).emit('chat', { nickname, uniqueId, comment: data.comment, profilePictureUrl });
+        const userObj = data.user || {};
+        const uniqueId = userObj.displayId || userObj.uniqueId || data.uniqueId || 'user';
+        const nickname = userObj.nickname || data.nickname || uniqueId || 'Người xem';
+        const profilePictureUrl =
+          userObj.avatarThumb?.urlList?.[0] ||
+          userObj.avatarThumb?.mUrls?.[0] ||
+          null;
+        const comment = data.content || data.comment || '';
+        if (!comment) return;
+        io.to(roomId).emit('chat', { nickname, uniqueId, comment, profilePictureUrl });
       });
 
-      // Viewer count
+      // Viewer count (tương thích v2.5+ dùng data.total và bản cũ dùng data.viewerCount)
       room.tiktokConnection.on(WebcastEvent.ROOM_USER, data => {
-        io.to(roomId).emit('viewer-count', { viewerCount: data.viewerCount });
+        const viewerCount = Number(data.viewerCount ?? data.total ?? 0);
+        io.to(roomId).emit('viewer-count', { viewerCount });
       });
 
       // Disconnect

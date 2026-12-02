@@ -1,5 +1,7 @@
 const express = require('express');
 const http = require('http');
+const https = require('https');
+const zlib = require('zlib');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const path = require('path');
@@ -367,6 +369,7 @@ app.use(async (req, res, next) => {
     '/api/gift-cache',
     '/api/debug-music',
     '/api/network-info',
+    '/api/proxy-status',
     '/api/rooms',
     '/api/translate',
     '/api/upload-sound',
@@ -1003,13 +1006,226 @@ app.get('/api/translate', (req, res) => {
   });
 });
 
+// ========================================
+// TIKTOK PROXY HELPER (hỗ trợ Proxy VN cho Render Free — 0 dependency ngoài)
+// Hỗ trợ các định dạng: http://user:pass@ip:port | ip:port:user:pass | ip:port
+// ========================================
+function parseProxyUrl(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^socks/i.test(s)) {
+    console.warn('[Proxy] Chỉ hỗ trợ HTTP/HTTPS Proxy (không dùng socks5).');
+    return null;
+  }
+  try {
+    if (/^https?:\/\//i.test(s)) {
+      const u = new URL(s);
+      return {
+        host: u.hostname,
+        port: Number(u.port) || 80,
+        username: decodeURIComponent(u.username || ''),
+        password: decodeURIComponent(u.password || '')
+      };
+    }
+    const parts = s.split(':');
+    if (parts.length === 2 && /^\d+$/.test(parts[1])) {
+      return { host: parts[0], port: Number(parts[1]), username: '', password: '' };
+    }
+    if (parts.length >= 4 && /^\d+$/.test(parts[1])) {
+      return { host: parts[0], port: Number(parts[1]), username: parts[2], password: parts.slice(3).join(':') };
+    }
+  } catch (e) {
+    console.warn('[Proxy] Định dạng TIKTOK_PROXY không hợp lệ:', e.message);
+  }
+  return null;
+}
+
+function httpsGetViaProxy(targetUrl, proxyInfo, timeoutMs = 12000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const targetPort = parsed.port || 443;
+    const connectHeaders = { Host: `${parsed.hostname}:${targetPort}` };
+    if (proxyInfo.username || proxyInfo.password) {
+      const auth = Buffer.from(`${proxyInfo.username}:${proxyInfo.password}`).toString('base64');
+      connectHeaders['Proxy-Authorization'] = `Basic ${auth}`;
+    }
+
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const proxyReq = http.request({
+      host: proxyInfo.host,
+      port: proxyInfo.port,
+      method: 'CONNECT',
+      path: `${parsed.hostname}:${targetPort}`,
+      headers: connectHeaders
+    });
+
+    const timer = setTimeout(() => {
+      try { proxyReq.destroy(); } catch (e) {}
+      finish(new Error('Proxy kết nối quá thời gian (timeout)'));
+    }, timeoutMs);
+
+    proxyReq.on('connect', (proxyRes, socket) => {
+      if (proxyRes.statusCode !== 200) {
+        socket.destroy();
+        return finish(new Error(`Proxy từ chối kết nối (HTTP ${proxyRes.statusCode}) — kiểm tra lại IP/Port/User/Pass của Proxy`));
+      }
+      const req = https.request({
+        host: parsed.hostname,
+        servername: parsed.hostname,
+        path: parsed.pathname + parsed.search,
+        method: 'GET',
+        socket,
+        agent: false,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept': 'application/json, text/html, */*',
+          'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+          'Accept-Encoding': 'gzip, deflate',
+          'Referer': 'https://www.tiktok.com/'
+        }
+      }, (res) => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          const enc = (res.headers['content-encoding'] || '').toLowerCase();
+          const decode = (cb) => {
+            if (enc === 'gzip') zlib.gunzip(buf, cb);
+            else if (enc === 'deflate') zlib.inflate(buf, cb);
+            else cb(null, buf);
+          };
+          decode((zErr, out) => {
+            if (zErr) return finish(zErr);
+            finish(null, { statusCode: res.statusCode, body: out.toString('utf8') });
+          });
+        });
+      });
+      req.on('error', (err) => {
+        socket.destroy();
+        finish(err);
+      });
+      req.end();
+    });
+
+    proxyReq.on('error', (err) => finish(new Error(`Không kết nối được tới Proxy: ${err.message}`)));
+    proxyReq.end();
+  });
+}
+
+function cleanTikTokInput(raw) {
+  let s = String(raw || '').trim();
+  // Nếu dán trực tiếp mã Room ID (17-20 chữ số)
+  if (/^\d{16,22}$/.test(s)) {
+    return { username: s, directRoomId: s };
+  }
+  // Nếu dán full link tiktok.com/@username/live?...
+  const atMatch = s.match(/tiktok\.com\/@([a-zA-Z0-9._-]+)/i);
+  if (atMatch) {
+    return { username: atMatch[1], directRoomId: null };
+  }
+  s = s.replace(/^@+/, '').split('/')[0].split('?')[0].trim();
+  return { username: s, directRoomId: null };
+}
+
+async function resolveTikTokRoomIdViaProxy(username, proxyInfo) {
+  // Phương án A: Gọi API api-live/user/room qua Proxy VN (nhẹ ~2KB)
+  const apiUrl = `https://www.tiktok.com/api-live/user/room/?aid=1988&uniqueId=${encodeURIComponent(username)}&sourceType=54`;
+  let apiErr = null;
+  try {
+    const res = await httpsGetViaProxy(apiUrl, proxyInfo, 12000);
+    if (res.statusCode === 200 && res.body) {
+      const json = JSON.parse(res.body);
+      const user = json?.data?.user;
+      const liveRoom = json?.data?.liveRoom;
+      if (user?.secret === true) {
+        const e = new Error('PRIVATE_ACCOUNT');
+        e.code = 'PRIVATE_ACCOUNT';
+        throw e;
+      }
+      if (user?.roomId) {
+        if (liveRoom?.status === 4 || user?.status === 4) {
+          const e = new Error('USER_OFFLINE');
+          e.code = 'USER_OFFLINE';
+          throw e;
+        }
+        return String(user.roomId);
+      }
+      if (user && (user.status === 4 || liveRoom?.status === 4 || user.roomId === '')) {
+        const e = new Error('USER_OFFLINE');
+        e.code = 'USER_OFFLINE';
+        throw e;
+      }
+      if (json.statusCode === 10221 || json.statusCode === 10202) {
+        const e = new Error('USER_NOT_FOUND');
+        e.code = 'USER_NOT_FOUND';
+        throw e;
+      }
+    }
+  } catch (e) {
+    if (e.code === 'PRIVATE_ACCOUNT' || e.code === 'USER_OFFLINE' || e.code === 'USER_NOT_FOUND') throw e;
+    apiErr = e;
+  }
+
+  // Phương án B: Fallback đọc HTML SIGI_STATE qua Proxy VN
+  try {
+    const htmlUrl = `https://www.tiktok.com/@${encodeURIComponent(username)}/live`;
+    const res = await httpsGetViaProxy(htmlUrl, proxyInfo, 12000);
+    const match = (res.body || '').match(/<script id="SIGI_STATE" type="application\/json">(.*?)<\/script>/);
+    if (match && match[1]) {
+      const sigi = JSON.parse(match[1]);
+      const info = sigi?.LiveRoom?.liveRoomUserInfo;
+      if (info?.user?.secret === true) {
+        const e = new Error('PRIVATE_ACCOUNT');
+        e.code = 'PRIVATE_ACCOUNT';
+        throw e;
+      }
+      const rid = info?.user?.roomId || info?.liveRoom?.roomId;
+      if (rid) return String(rid);
+      if (info?.liveRoom?.status === 4 || info?.user?.status === 4) {
+        const e = new Error('USER_OFFLINE');
+        e.code = 'USER_OFFLINE';
+        throw e;
+      }
+    }
+  } catch (e) {
+    if (e.code === 'PRIVATE_ACCOUNT' || e.code === 'USER_OFFLINE' || e.code === 'USER_NOT_FOUND') throw e;
+    if (!apiErr) apiErr = e;
+  }
+
+  throw apiErr || new Error('Không lấy được Room ID qua Proxy');
+}
+
+// Kiểm tra trạng thái Proxy (không lộ mật khẩu)
+app.get('/api/proxy-status', (req, res) => {
+  const raw = process.env.TIKTOK_PROXY || process.env.PROXY_URL || '';
+  const parsed = parseProxyUrl(raw);
+  res.json({
+    proxyConfigured: !!parsed,
+    proxyHost: parsed ? `${parsed.host}:${parsed.port}` : null,
+    signApiKeyConfigured: !!(process.env.SIGN_API_KEY || process.env.EULER_API_KEY)
+  });
+});
+
 // TikTok Connect (per room)
 app.post('/api/tiktok/connect', (req, res) => {
-  const { username } = req.body;
-  if (!username) return res.status(400).json({ error: 'Vui lòng cung cấp TikTok Username' });
+  const rawUsername = req.body.username;
+  if (!rawUsername) return res.status(400).json({ error: 'Vui lòng cung cấp TikTok Username' });
 
-  const roomId = username;
+  const { username, directRoomId } = cleanTikTokInput(rawUsername);
+  if (!username) return res.status(400).json({ error: 'TikTok Username không hợp lệ!' });
+
+  const roomId = req.body.room || username;
   const room = getOrCreateRoom(roomId);
+  room.tiktokUsername = username;
 
   if (room.tiktokConnection && (room.connectionStatus === 'connected' || room.connectionStatus === 'connecting')) {
     return res.json({ success: true, message: 'Đã kết nối sẵn', status: room.connectionStatus });
@@ -1020,18 +1236,106 @@ app.post('/api/tiktok/connect', (req, res) => {
   }
 
   room.connectionStatus = 'connecting';
-  io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username: roomId });
+  io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username });
 
-  try {
-    room.tiktokConnection = new TikTokLiveConnection(username, { enableExtendedGiftInfo: true });
+  // Trả HTTP ngay để UI hiện "Đang kết nối...", xử lý bất đồng bộ bên dưới
+  res.json({ success: true, message: 'Đang kết nối...', status: room.connectionStatus });
 
-    room.tiktokConnection.connect()
-      .then(state => {
-        room.connectionStatus = 'connected';
-        io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username: roomId, roomId: state.roomId });
-        io.to(roomId).emit('sys-log', { type: 'success', text: `Kết nối thành công tới Live của @${username} (Room: ${state.roomId})` });
-        
-        // Fetch all available gifts with real TikTok images
+  (async () => {
+    try {
+      const signApiKey = process.env.SIGN_API_KEY || process.env.EULER_API_KEY || undefined;
+      const proxyInfo = parseProxyUrl(process.env.TIKTOK_PROXY || process.env.PROXY_URL || '');
+      let resolvedRoomId = directRoomId || null;
+
+      // Nếu đã cấu hình Proxy VN (TIKTOK_PROXY) → lấy Room ID qua Proxy VN sạch (chỉ ~2KB)
+      if (!resolvedRoomId && proxyInfo) {
+        try {
+          resolvedRoomId = await resolveTikTokRoomIdViaProxy(username, proxyInfo);
+          console.log(`[Proxy] Đã lấy Room ID của @${username} qua Proxy (${proxyInfo.host}): ${resolvedRoomId}`);
+        } catch (proxyErr) {
+          if (proxyErr.code === 'PRIVATE_ACCOUNT') {
+            throw new Error('"secret":true');
+          }
+          if (proxyErr.code === 'USER_OFFLINE') {
+            throw new Error("The requested user isn't online");
+          }
+          if (proxyErr.code === 'USER_NOT_FOUND') {
+            throw new Error('user_not_found');
+          }
+          console.warn(`[Proxy] Lỗi lấy Room ID qua Proxy (${proxyErr.message}), thử kết nối trực tiếp...`);
+        }
+      }
+
+      const connOptions = resolvedRoomId
+        ? {
+            fetchRoomInfoOnConnect: false,
+            enableExtendedGiftInfo: false,
+            ...(signApiKey ? { signApiKey } : {})
+          }
+        : {
+            enableExtendedGiftInfo: true,
+            ...(signApiKey ? { signApiKey } : {})
+          };
+
+      room.tiktokConnection = new TikTokLiveConnection(username, connOptions);
+
+      // GIFT event (có chống trùng lặp streak/event từ TikTok)
+      if (!room.processedGifts) room.processedGifts = new Set();
+      room.tiktokConnection.on(WebcastEvent.GIFT, data => {
+        const uniqueId = data.user ? data.user.uniqueId : (data.uniqueId || 'user');
+        const nickname = data.user ? data.user.nickname : (data.nickname || 'Người xem');
+        const profilePictureUrl = (data.user && data.user.avatarThumb && data.user.avatarThumb.mUrls) ? data.user.avatarThumb.mUrls[0] : (data.profilePictureUrl || null);
+        const giftName = data.giftDetails ? data.giftDetails.giftName : (data.giftName || 'Gift_' + data.giftId);
+        const diamondCount = data.giftDetails ? data.giftDetails.diamondCount : (data.diamondCount || 0);
+        const repeatCount = data.repeatCount || 1;
+        const giftType = data.giftDetails ? data.giftDetails.giftType : (data.giftType || 1);
+        const isStreak = giftType === 1;
+        const isStreakEnd = data.repeatEnd === 1 || data.repeatEnd === true || data.repeatEnd === 'true';
+        const giftPictureUrl = (data.giftDetails && data.giftDetails.giftPictureUrl)
+          ? data.giftDetails.giftPictureUrl
+          : (data.giftPictureUrl || null);
+        if (!isStreak || isStreakEnd) {
+          const groupId = data.groupId || data.msgId || `${uniqueId}_${data.giftId}_${repeatCount}_${Math.floor(Date.now() / 3000)}`;
+          const dedupKey = `${uniqueId}_${data.giftId}_${groupId}_${repeatCount}`;
+          if (room.processedGifts.has(dedupKey)) return;
+          room.processedGifts.add(dedupKey);
+          setTimeout(() => room.processedGifts.delete(dedupKey), 10000);
+
+          io.to(roomId).emit('gift', { giftName, repeatCount, diamondCount, nickname, uniqueId, giftId: data.giftId, profilePictureUrl, giftPictureUrl });
+        }
+      });
+
+      // CHAT event
+      room.tiktokConnection.on(WebcastEvent.CHAT, data => {
+        const uniqueId = data.user ? data.user.uniqueId : (data.uniqueId || 'user');
+        const nickname = data.user ? data.user.nickname : (data.nickname || 'Người xem');
+        const profilePictureUrl = (data.user && data.user.avatarThumb && data.user.avatarThumb.mUrls) ? data.user.avatarThumb.mUrls[0] : null;
+        io.to(roomId).emit('chat', { nickname, uniqueId, comment: data.comment, profilePictureUrl });
+      });
+
+      // Viewer count
+      room.tiktokConnection.on(WebcastEvent.ROOM_USER, data => {
+        io.to(roomId).emit('viewer-count', { viewerCount: data.viewerCount });
+      });
+
+      // Disconnect
+      room.tiktokConnection.on(WebcastEvent.DISCONNECT, () => {
+        room.connectionStatus = 'disconnected';
+        io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username });
+        io.to(roomId).emit('sys-log', { type: 'warning', text: `Đã mất kết nối tới Live của @${username}` });
+        room.tiktokConnection = null;
+      });
+
+      const state = resolvedRoomId
+        ? await room.tiktokConnection.connect(resolvedRoomId)
+        : await room.tiktokConnection.connect();
+
+      room.connectionStatus = 'connected';
+      io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username, roomId: state.roomId || resolvedRoomId });
+      io.to(roomId).emit('sys-log', { type: 'success', text: `Kết nối thành công tới Live của @${username} (Room: ${state.roomId || resolvedRoomId})` });
+
+      // Fetch available gifts (optional, skipped safely if blocked)
+      if (!resolvedRoomId) {
         try {
           room.tiktokConnection.getAvailableGifts().then(gifts => {
             if (gifts && gifts.length > 0) {
@@ -1042,93 +1346,40 @@ app.post('/api/tiktok/connect', (req, res) => {
                 imageUrl: g.image ? g.image.url_list?.[0] : (g.giftPictureUrl || g.icon?.url_list?.[0] || null)
               })).filter(g => g.imageUrl);
               io.to(roomId).emit('gift-catalog', giftCatalog);
-              // Lưu vào cache để dùng lần sau khi chưa connect
               saveGiftCache(giftCatalog);
               console.log(`  🎁 Đã tải ${giftCatalog.length} quà với ảnh thật từ TikTok (đã cache)`);
             }
           }).catch(() => {});
         } catch(e) {}
-      })
-      .catch(err => {
-        room.connectionStatus = 'disconnected';
-        const rawErr = [
-          err && err.message ? err.message : '',
-          ...(Array.isArray(err && err.errors) ? err.errors.map(e => (e && e.message) ? e.message : String(e)) : [])
-        ].join(' | ');
-        let friendlyErr = '';
-        if (rawErr.includes('"secret":true') || rawErr.includes('private')) {
-          friendlyErr = `Tài khoản @${username} đang để chế độ Riêng tư! Hãy mở TikTok → Cài đặt → Quyền riêng tư → Tắt "Tài khoản riêng tư" rồi kết nối lại.`;
-        } else if (/isn't online|not online|offline|live has ended|status":4/i.test(rawErr)) {
-          friendlyErr = `Tài khoản @${username} hiện chưa bật Live! Hãy mở phát Live trên TikTok trước rồi bấm Kết Nối.`;
-        } else if (/user_not_found|not found|404/i.test(rawErr)) {
-          friendlyErr = `Không tìm thấy tài khoản @${username}. Vui lòng kiểm tra lại đúng TikTok ID (không có dấu cách).`;
-        } else if (/blocked|SIGI_STATE|429|rate|euler/i.test(rawErr)) {
-          friendlyErr = `TikTok đang tạm chặn hoặc @${username} chưa bật Live công khai. Vui lòng kiểm tra phiên Live và thử lại sau vài giây.`;
-        } else {
-          friendlyErr = err && err.message
-            ? `Không thể kết nối tới @${username}: ${err.message}`
-            : `Không thể kết nối tới @${username}. Hãy kiểm tra tài khoản đã bật Live công khai chưa.`;
-        }
-        io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username: roomId, error: friendlyErr });
-        io.to(roomId).emit('sys-log', { type: 'error', text: friendlyErr });
-        room.tiktokConnection = null;
-      });
-
-    // GIFT event (có chống trùng lặp streak/event từ TikTok)
-    if (!room.processedGifts) room.processedGifts = new Set();
-    room.tiktokConnection.on(WebcastEvent.GIFT, data => {
-      const uniqueId = data.user ? data.user.uniqueId : (data.uniqueId || 'user');
-      const nickname = data.user ? data.user.nickname : (data.nickname || 'Người xem');
-      const profilePictureUrl = (data.user && data.user.avatarThumb && data.user.avatarThumb.mUrls) ? data.user.avatarThumb.mUrls[0] : (data.profilePictureUrl || null);
-      const giftName = data.giftDetails ? data.giftDetails.giftName : (data.giftName || 'Gift_' + data.giftId);
-      const diamondCount = data.giftDetails ? data.giftDetails.diamondCount : (data.diamondCount || 0);
-      const repeatCount = data.repeatCount || 1;
-      const giftType = data.giftDetails ? data.giftDetails.giftType : (data.giftType || 1);
-      const isStreak = giftType === 1;
-      const isStreakEnd = data.repeatEnd === 1 || data.repeatEnd === true || data.repeatEnd === 'true';
-      // Get gift image URL from TikTok API
-      const giftPictureUrl = (data.giftDetails && data.giftDetails.giftPictureUrl) 
-        ? data.giftDetails.giftPictureUrl 
-        : (data.giftPictureUrl || null);
-      if (!isStreak || isStreakEnd) {
-        // Chống TikTok gửi trùng event kết thúc combo (hoặc gửi nhiều gói tin cho cùng 1 lần tặng)
-        const groupId = data.groupId || data.msgId || `${uniqueId}_${data.giftId}_${repeatCount}_${Math.floor(Date.now() / 3000)}`;
-        const dedupKey = `${uniqueId}_${data.giftId}_${groupId}_${repeatCount}`;
-        if (room.processedGifts.has(dedupKey)) return;
-        room.processedGifts.add(dedupKey);
-        setTimeout(() => room.processedGifts.delete(dedupKey), 10000);
-
-        io.to(roomId).emit('gift', { giftName, repeatCount, diamondCount, nickname, uniqueId, giftId: data.giftId, profilePictureUrl, giftPictureUrl });
       }
-    });
-
-    // CHAT event
-    room.tiktokConnection.on(WebcastEvent.CHAT, data => {
-      const uniqueId = data.user ? data.user.uniqueId : (data.uniqueId || 'user');
-      const nickname = data.user ? data.user.nickname : (data.nickname || 'Người xem');
-      const profilePictureUrl = (data.user && data.user.avatarThumb && data.user.avatarThumb.mUrls) ? data.user.avatarThumb.mUrls[0] : null;
-      io.to(roomId).emit('chat', { nickname, uniqueId, comment: data.comment, profilePictureUrl });
-    });
-
-    // Viewer count
-    room.tiktokConnection.on(WebcastEvent.ROOM_USER, data => {
-      io.to(roomId).emit('viewer-count', { viewerCount: data.viewerCount });
-    });
-
-    // Disconnect
-    room.tiktokConnection.on(WebcastEvent.DISCONNECT, () => {
+    } catch (err) {
       room.connectionStatus = 'disconnected';
-      io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username: roomId });
-      io.to(roomId).emit('sys-log', { type: 'warning', text: `Đã mất kết nối tới Live của @${username}` });
+      const rawErr = [
+        err && err.message ? err.message : '',
+        ...(Array.isArray(err && err.errors) ? err.errors.map(e => (e && e.message) ? e.message : String(e)) : [])
+      ].join(' | ');
+      console.error(`[TikTok Connect Error] @${username}:`, rawErr);
+      let friendlyErr = '';
+      if (rawErr.includes('"secret":true') || rawErr.includes('private')) {
+        friendlyErr = `Tài khoản @${username} đang để chế độ Riêng tư! Hãy mở TikTok → Cài đặt → Quyền riêng tư → Tắt "Tài khoản riêng tư" rồi kết nối lại.`;
+      } else if (/isn't online|not online|offline|live has ended|status":4/i.test(rawErr)) {
+        friendlyErr = `Tài khoản @${username} hiện chưa bật Live! Hãy mở phát Live trên TikTok trước rồi bấm Kết Nối.`;
+      } else if (/user_not_found|not found|404/i.test(rawErr)) {
+        friendlyErr = `Không tìm thấy tài khoản @${username}. Vui lòng kiểm tra lại đúng TikTok ID (không có dấu cách).`;
+      } else if (/Proxy/i.test(rawErr)) {
+        friendlyErr = rawErr;
+      } else if (/blocked|SIGI_STATE|429|rate|euler/i.test(rawErr)) {
+        friendlyErr = `TikTok đang tạm chặn IP server hoặc @${username} chưa bật Live công khai. Vui lòng kiểm tra Proxy VN (TIKTOK_PROXY) và thử lại.`;
+      } else {
+        friendlyErr = err && err.message
+          ? `Không thể kết nối tới @${username}: ${err.message}`
+          : `Không thể kết nối tới @${username}. Hãy kiểm tra tài khoản đã bật Live công khai chưa.`;
+      }
+      io.to(roomId).emit('tiktok-status', { status: room.connectionStatus, username, error: friendlyErr });
+      io.to(roomId).emit('sys-log', { type: 'error', text: friendlyErr });
       room.tiktokConnection = null;
-    });
-
-    res.json({ success: true, message: 'Đang kết nối...', status: room.connectionStatus });
-  } catch (err) {
-    room.connectionStatus = 'disconnected';
-    room.tiktokConnection = null;
-    res.status(500).json({ error: err.message });
-  }
+    }
+  })();
 });
 
 // TikTok Disconnect (per room)
